@@ -13,15 +13,19 @@ class MJASHIK_NPC_Post_Integration {
     public function __construct() {
         // Admin Hooks
         add_action('admin_enqueue_scripts', array($this, 'mjashik_admin_enqueue_scripts'));
-        add_action('edit_form_after_title', array($this, 'mjashik_add_admin_download_button'));
-        add_action('admin_footer', array($this, 'mjashik_render_hidden_card'));
+        add_action('edit_form_after_title',  array($this, 'mjashik_add_admin_download_button'));
+        add_action('admin_footer',           array($this, 'mjashik_render_hidden_card'));
 
         // Frontend Hooks
         if (get_option('mjashik_npc_show_download_button', 'yes') === 'yes') {
-            add_action('wp_enqueue_scripts', array($this, 'mjashik_frontend_enqueue_scripts'));
-            add_filter('the_content', array($this, 'mjashik_add_frontend_download_button'));
-            add_action('wp_footer', array($this, 'mjashik_render_hidden_card'));
+            add_action('wp_enqueue_scripts',  array($this, 'mjashik_frontend_enqueue_scripts'));
+            add_filter('the_content',         array($this, 'mjashik_add_frontend_download_button'));
+            add_action('wp_footer',           array($this, 'mjashik_render_hidden_card'));
         }
+
+        // AJAX: standalone card renderer (theme-CSS-free iframe approach)
+        add_action('wp_ajax_npc_render_card',        array($this, 'npc_render_card_standalone'));
+        add_action('wp_ajax_nopriv_npc_render_card', array($this, 'npc_render_card_standalone'));
     }
     
     /**
@@ -47,19 +51,35 @@ class MJASHIK_NPC_Post_Integration {
                 array('mjashik-npc-bangla-fonts'),
                 MJASHIK_NPC_VERSION
             );
-            
+
+            // ── Template-specific card.js (must load BEFORE admin.js) ──
+            $active_tpl    = MJASHIK_NPC_Template_Loader::get_active_template();
+            $template_card_js = MJASHIK_NPC_Template_Loader::get_template_file($active_tpl, 'card.js');
+            if ($template_card_js) {
+                wp_enqueue_script(
+                    'mjashik-npc-template-card-js',
+                    MJASHIK_NPC_PLUGIN_URL . 'templates/' . $active_tpl . '/card.js',
+                    array('html2canvas'),
+                    MJASHIK_NPC_VERSION,
+                    true
+                );
+            }
+
+            // ── Core admin.js (depends on template card.js being registered first) ──
             wp_enqueue_script(
                 'mjashik-npc-admin-js',
                 MJASHIK_NPC_PLUGIN_URL . 'assets/js/admin.js',
-                array('jquery', 'html2canvas'),
+                array('jquery', 'html2canvas', 'mjashik-npc-template-card-js'),
                 MJASHIK_NPC_VERSION,
                 true
             );
             
             wp_localize_script('mjashik-npc-admin-js', 'mjashik_npc_data', array(
-                'post_id' => isset($post) ? $post->ID : 0,
+                'post_id'         => isset($post) ? $post->ID : 0,
+                'ajax_url'        => admin_url('admin-ajax.php'),
+                'nonce'           => wp_create_nonce('npc_render_card'),
                 'generating_text' => __('Generating...', 'newspaper-social-media-photo-card'),
-                'download_text' => __('Download Photo Card', 'newspaper-social-media-photo-card'),
+                'download_text'   => __('Download Photo Card', 'newspaper-social-media-photo-card'),
             ));
         }
     }
@@ -91,18 +111,31 @@ class MJASHIK_NPC_Post_Integration {
             global $post;
             wp_enqueue_script('html2canvas', MJASHIK_NPC_PLUGIN_URL . 'assets/js/html2canvas.min.js', [], '1.4.1', true);
             
-            // Enqueue dashicons for the button icon (usually only loaded for logged-in users)
             wp_enqueue_style('dashicons');
-
             wp_enqueue_style('mjashik-npc-bangla-fonts', MJASHIK_NPC_PLUGIN_URL . 'assets/css/bangla-fonts.css', array(), MJASHIK_NPC_VERSION);
-
-            // Reusing admin CSS/JS for the card rendering and button functionality
             wp_enqueue_style('mjashik-npc-admin-css', MJASHIK_NPC_PLUGIN_URL . 'assets/css/admin.css', array('mjashik-npc-bangla-fonts'), MJASHIK_NPC_VERSION);
-            wp_enqueue_script('mjashik-npc-admin-js', MJASHIK_NPC_PLUGIN_URL . 'assets/js/admin.js', array('jquery', 'html2canvas'), MJASHIK_NPC_VERSION, true);
+
+            // ── Template-specific card.js (must load BEFORE admin.js) ──
+            $active_tpl       = MJASHIK_NPC_Template_Loader::get_active_template();
+            $template_card_js = MJASHIK_NPC_Template_Loader::get_template_file($active_tpl, 'card.js');
+            if ($template_card_js) {
+                wp_enqueue_script(
+                    'mjashik-npc-template-card-js',
+                    MJASHIK_NPC_PLUGIN_URL . 'templates/' . $active_tpl . '/card.js',
+                    array('html2canvas'),
+                    MJASHIK_NPC_VERSION,
+                    true
+                );
+            }
+
+            // ── Core admin.js ──
+            wp_enqueue_script('mjashik-npc-admin-js', MJASHIK_NPC_PLUGIN_URL . 'assets/js/admin.js', array('jquery', 'html2canvas', 'mjashik-npc-template-card-js'), MJASHIK_NPC_VERSION, true);
             wp_localize_script('mjashik-npc-admin-js', 'mjashik_npc_data', array(
-                'post_id' => isset($post) ? $post->ID : 0,
+                'post_id'         => isset($post) ? $post->ID : 0,
+                'ajax_url'        => admin_url('admin-ajax.php'),
+                'nonce'           => wp_create_nonce('npc_render_card'),
                 'generating_text' => esc_html__('Generating...', 'newspaper-social-media-photo-card'),
-                'download_text' => esc_html__('Download Photo Card', 'newspaper-social-media-photo-card'),
+                'download_text'   => esc_html__('Download Photo Card', 'newspaper-social-media-photo-card'),
             ));
         }
     }
@@ -154,6 +187,7 @@ class MJASHIK_NPC_Post_Integration {
 
     /**
      * Render the Hidden Card in Admin or Frontend Footer
+     * Delegates HTML rendering to the active template's template-card.php
      */
     public function mjashik_render_hidden_card() {
         global $post, $pagenow;
@@ -203,89 +237,110 @@ class MJASHIK_NPC_Post_Integration {
         $card_h   = 800;
         $footer_h = 80;
 
-        $html = "
-        <div id='npc-hidden-container' style='position:absolute; left:-9999px; top:-9999px;'>
-            <div id='npc-card-capture' style='width:{$card_w}px; height:{$card_h}px; position:relative; overflow:hidden; font-family:\"Noto Sans Bengali\",sans-serif; background:#fff; display:flex; flex-direction:column;'>
+        // SVG icon callable — passed into template scope
+        $post_obj = $this;
+        $mjashik_social_icon_fn = function($type, $color) use ($post_obj) {
+            return $post_obj->mjashik_get_social_icon_svg($type, $color);
+        };
 
-                <!-- 1. IMAGE AREA — fills remaining space (flex:1), uses CSS background-image for html2canvas -->
-                <div style='position:relative; width:100%; flex:1 1 auto; min-height:200px; overflow:hidden; "
-                    . ($thumbnail_url
-                        ? "background-image:url(" . esc_url($thumbnail_url) . "); background-size:cover; background-position:center top;"
-                        : "background:linear-gradient(135deg,#dde3ea,#b2bec3);")
-                    . "'>
+        // Bundle vars for the template
+        $card_vars = compact(
+            'logo_url', 'logo_shadow', 'font_color', 'title_area_bg',
+            'date_bg', 'date_color', 'footer_bg', 'footer_color',
+            'date_format', 'website_url', 'title_fs', 'footer_fs',
+            'title_font', 'date_font', 'social_links',
+            'thumbnail_url', 'date', 'title',
+            'card_w', 'card_h', 'footer_h',
+            'mjashik_social_icon_fn'
+        );
 
-                    <!-- Gradient Overlay -->
-                    <div style='position:absolute; bottom:0; left:0; width:100%; height:160px; background:linear-gradient(to top,rgba(0,0,0,0.65),transparent); z-index:10;'></div>
+        // Load the active template's card file
+        $active_tpl = MJASHIK_NPC_Template_Loader::get_active_template();
+        MJASHIK_NPC_Template_Loader::include_template($active_tpl, 'template-card.php', $card_vars);
+    }
 
-                    <!-- Logo (Top Left) -->
-                    <div style='position:absolute; top:28px; left:28px; z-index:30; filter:drop-shadow(0 2px 6px " . esc_attr($logo_shadow) . ");'>
-                        " . ($logo_url ? "<img src='" . esc_url($logo_url) . "' style='height:auto; width:auto; max-width:240px; display:block;' crossorigin='anonymous'>" : "") . "
-                    </div>
+    /**
+     * AJAX endpoint to render the card HTML inside a clean iframe
+     */
+    public function npc_render_card_standalone() {
+        check_ajax_referer('npc_render_card', 'nonce');
 
-                    <!-- Date Badge (Top Right) -->
-                    <div style='position:absolute; top:28px; right:28px; background:" . esc_attr($date_bg) . "; color:" . esc_attr($date_color) . "; padding:10px 22px; font-weight:bold; font-size:18px; border-radius:50px; box-shadow:0 4px 12px rgba(0,0,0,0.3); z-index:30; border:2px solid rgba(255,255,255,0.6); font-family:" . esc_attr($date_font) . ",sans-serif;'>
-                        " . esc_html($date) . "
-                    </div>
-                </div>
-
-                <!-- 2. TITLE AREA — auto height, custom bg & text color -->
-                <div style='position:relative; width:100%; flex:0 0 auto; border-top:5px solid " . esc_attr($date_bg) . "; box-sizing:border-box; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:28px 50px; text-align:center; overflow:hidden; background-color:" . esc_attr($title_area_bg) . ";'>
-
-                    <!-- Watermark logo -->
-                    <div style='position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); opacity:" . esc_attr(((int) get_option('mjashik_npc_watermark_opacity', 8)) / 100) . "; width:55%; pointer-events:none; z-index:2;'>
-                        " . ($logo_url ? "<img src='" . esc_url($logo_url) . "' style='width:100%; height:auto;' crossorigin='anonymous'>" : "") . "
-                    </div>
-
-                    <!-- Headline -->
-                    <div style='position:relative; z-index:10; width:100%;'>
-                        <h1 style='margin:0; padding:0; font-size:" . esc_attr($title_fs) . "px; line-height:1.5; font-weight:700; color:" . esc_attr($font_color) . "; width:100%; text-shadow:0 1px 2px rgba(0,0,0,0.06); font-family:" . esc_attr($title_font) . ",sans-serif;'>
-                            " . esc_html($title) . "
-                        </h1>
-                    </div>
-                </div>
-
-                <!-- 3. FOOTER — fixed height -->
-                <div style='width:100%; height:80px; background:" . esc_attr($footer_bg) . "; color:" . esc_attr($footer_color) . "; display:flex; align-items:center; justify-content:center; gap:20px; font-size:" . esc_attr($footer_fs) . "px; font-weight:600; letter-spacing:1px; flex:0 0 80px; position:relative; overflow:hidden;'>
-                    <div style='position:absolute; top:0; left:0; width:100%; height:4px; background:rgba(255,255,255,0.1);'></div>
-                    ";
-
-        if (!empty($website_url)) {
-            $html .= "<span style='text-shadow:0 2px 4px rgba(0,0,0,0.2); white-space:nowrap;'>" . esc_html($website_url) . "</span>";
+        $post_id = isset($_GET['post_id']) ? intval($_GET['post_id']) : 0;
+        $_post = get_post($post_id);
+        if (!$_post || $_post->post_type !== 'post') {
+            wp_die('Invalid post');
         }
 
-        if (!empty($social_links)) {
-            if (!empty($website_url)) {
-                $html .= "<span style='opacity:0.4;'>|</span>";
-            }
-            $html .= "<div style='display:flex; align-items:center; gap:18px;'>";
-            foreach ($social_links as $link) {
-                if (empty($link['text']) && empty($link['custom_img']) && $link['type'] !== 'custom') continue;
-                
-                $html .= "<div style='display:flex; align-items:center; gap:6px;'>";
-                
-                if ($link['type'] === 'custom' && !empty($link['custom_img'])) {
-                    $html .= "<img src='" . esc_url($link['custom_img']) . "' style='width:22px; height:22px; border-radius:4px; object-fit:cover;' crossorigin='anonymous'>";
-                } else {
-                    $html .= "<span style='display:flex; align-items:center;'>";
-                    $html .= $this->mjashik_get_social_icon_svg($link['type'], $footer_color);
-                    $html .= "</span>";
-                }
+        $post_date = $_post->post_date;
+        $post_title = $_post->post_title;
+        
+        // Settings
+        $logo_url       = get_option('mjashik_npc_logo_url');
+        $logo_shadow    = get_option('mjashik_npc_logo_shadow_color', '#000000');
+        $font_color     = get_option('mjashik_npc_font_color', '#ffffff');
+        $title_area_bg  = get_option('mjashik_npc_title_area_bg_color', '#AA0001');
+        $date_bg        = get_option('mjashik_npc_date_bg_color', '#AA0001');
+        $date_color     = get_option('mjashik_npc_date_text_color', '#ffffff');
+        $footer_bg      = get_option('mjashik_npc_footer_bg_color', '#AA0001');
+        $footer_color   = get_option('mjashik_npc_footer_text_color', '#ffffff');
+        $date_format    = get_option('mjashik_npc_date_format', 'd F Y');
+        $website_url    = get_option('mjashik_npc_website_url', 'www.hostbuybd.com');
+        $title_fs       = get_option('mjashik_npc_title_font_size', 42);
+        $footer_fs      = get_option('mjashik_npc_footer_font_size', 22);
+        $title_font     = get_option('mjashik_npc_title_font', 'SolaimanLipi');
+        $date_font      = get_option('mjashik_npc_date_font', 'SolaimanLipi');
+        
+        $social_raw     = get_option('mjashik_npc_social_links', '[]');
+        $social_links   = json_decode($social_raw, true);
+        if (!is_array($social_links)) $social_links = array();
+        
+        $thumbnail_url = $post_id ? get_the_post_thumbnail_url($post_id, 'full') : '';
+        $date  = date_i18n($date_format, strtotime($post_date));
+        $title = $post_title;
 
-                if (!empty($link['text'])) {
-                    $html .= "<span style='text-shadow:0 2px 4px rgba(0,0,0,0.2); font-size:" . esc_attr(max(10, $footer_fs - 4)) . "px;'>" . esc_html($link['text']) . "</span>";
-                }
-                
-                $html .= "</div>";
-            }
-            $html .= "</div>";
-        }
+        // Layout Config — dynamic: image flex-grows, title auto-height, footer fixed
+        $card_w   = 800;
+        $card_h   = 800;
+        $footer_h = 80;
 
-        $html .= "
-                </div>
+        // SVG icon callable — passed into template scope
+        $post_obj = $this;
+        $mjashik_social_icon_fn = function($type, $color) use ($post_obj) {
+            return $post_obj->mjashik_get_social_icon_svg($type, $color);
+        };
 
-            </div>
-        </div>";
+        // Bundle vars for the template
+        $card_vars = compact(
+            'logo_url', 'logo_shadow', 'font_color', 'title_area_bg',
+            'date_bg', 'date_color', 'footer_bg', 'footer_color',
+            'date_format', 'website_url', 'title_fs', 'footer_fs',
+            'title_font', 'date_font', 'social_links',
+            'thumbnail_url', 'date', 'title',
+            'card_w', 'card_h', 'footer_h',
+            'mjashik_social_icon_fn'
+        );
 
-        echo $html;
+        $active_tpl = MJASHIK_NPC_Template_Loader::get_active_template();
+
+        ?>
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+    <meta charset="utf-8">
+    <style>
+        body { margin: 0; padding: 0; background: transparent; }
+        /* Reset the container position so it shows normally in the iframe */
+        #npc-hidden-container { position: relative !important; left: 0 !important; top: 0 !important; z-index: 1 !important; }
+    </style>
+    <link rel='stylesheet' href='<?php echo esc_url(MJASHIK_NPC_PLUGIN_URL . 'assets/css/bangla-fonts.css'); ?>' media='all' />
+    <link rel='stylesheet' href='<?php echo esc_url(MJASHIK_NPC_PLUGIN_URL . 'assets/css/admin.css'); ?>' media='all' />
+</head>
+<body>
+    <?php MJASHIK_NPC_Template_Loader::include_template($active_tpl, 'template-card.php', $card_vars); ?>
+</body>
+</html>
+        <?php
+        wp_die();
     }
 }
+
